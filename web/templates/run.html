@@ -18,6 +18,117 @@
 
 <div class="metrics" id="metrics"></div>
 
+{# ------------------------------------------------------------------ #}
+{# 复验构建卡片：服务端先渲染一份（无 JS / 直接抓 HTML 也能看到结论），  #}
+{# 浏览器加载后由 renderVerify() 用 /api 数据接管并轮询。               #}
+{# ------------------------------------------------------------------ #}
+<div class="card" id="verifyCard" style="scroll-margin-top:16px">
+  <h2>复验构建 · 按原输入在另一绝对路径重建 collector-plugin.so</h2>
+  <div id="verifyBox">
+    {% set v = run.verification %}
+    {% if run.verdict != 'success' %}
+      <div class="hint">
+        只有<b>构建成功</b>并保存了 <code>collector-plugin.so</code> 的演练才提供复验。
+        当前结论：<span class="badge b-muted">{{ run.verdict or run.status }}</span>
+      </div>
+    {% else %}
+      <form method="post" action="/runs/{{ run.id }}/reverify#verify" style="margin:0 0 14px">
+        <button class="primary" id="reverifySubmit" type="submit" style="width:auto;padding:10px 24px"
+                {% if verify_running %}disabled{% endif %}>
+          {% if verify_running %}<span class="live-dot"></span>复验构建中…{% else %}复验构建{% endif %}
+        </button>
+        <span class="hint" style="margin-left:10px">
+          沿用开工前留存的 <code>sample/</code> 源码树、<code>tools/</code> 构建脚本与构建参数，
+          在另一个绝对路径下的<b>全新空目录</b>里重建；两份 <code>.so</code> 均保留 <code>-g</code>
+          调试信息、源码位置按仓库相对路径（<code>sample/src/…</code>）记录；
+          <b>整文件 SHA-256 一致才显示通过</b>。
+        </span>
+      </form>
+
+      <table class="sha-table">
+        <thead>
+          <tr><th style="width:170px">文件</th><th>SHA-256（整文件）</th><th style="width:110px">大小</th><th style="width:150px">产物 / 日志</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><b>原始构建</b><br><span class="hint mono">runs/{{ run.id }}/collector-plugin.so</span></td>
+            <td class="sha" id="origSha" data-sha-role="original-sha256">
+              {% if run.original_so %}{{ run.original_so.sha256 }}{% else %}<span class="muted">—</span>{% endif %}
+            </td>
+            <td class="mono">{% if run.original_so %}{{ run.original_so.size }} B{% else %}—{% endif %}</td>
+            <td>{% if run.original_so %}<a class="btn" href="/runs/{{ run.id }}/so">下载 .so</a>{% endif %}</td>
+          </tr>
+          <tr>
+            <td><b>复验重建</b><br>
+              {% if v and v.rebuild_dir %}<span class="hint mono" title="{{ v.rebuild_dir }}">{{ v.rebuild_dir }}</span>{% else %}<span class="hint">尚未重建</span>{% endif %}
+            </td>
+            <td class="sha" id="verifySha" data-sha-role="rebuilt-sha256">
+              {% if v and v.rebuilt_sha256 %}{{ v.rebuilt_sha256 }}{% else %}<span class="muted">—</span>{% endif %}
+            </td>
+            <td class="mono">{% if v and v.rebuilt_size %}{{ v.rebuilt_size }} B{% else %}—{% endif %}</td>
+            <td>
+              {% if v and (v.so_available or v.rebuilt_sha256) %}<a class="btn" href="{{ v.so_url }}">下载 .so</a>{% endif %}
+              {% if v and (v.log_available or v.status in ['passed','failed','mismatch']) %}<a class="btn" href="{{ v.log_url }}" target="_blank">复验日志</a>{% endif %}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div id="verifyStatus" style="margin-top:14px">
+        {% if v %}
+          {% if v.status == 'passed' %}
+            <span class="badge b-ok">✓ 复验通过 · 两份 .so 字节一致</span>
+          {% elif v.status == 'mismatch' %}
+            <span class="badge b-bad">✗ SHA-256 不一致 · 复验未通过</span>
+          {% elif v.status == 'missing_materials' %}
+            <span class="badge b-warn">缺少原始材料 · 未复验</span>
+          {% elif v.status == 'missing_original' %}
+            <span class="badge b-warn">缺少原始构建产物</span>
+          {% elif v.status == 'failed' %}
+            <span class="badge b-bad">复验构建失败</span>
+          {% elif v.status == 'running' %}
+            <span class="badge b-run"><span class="live-dot"></span>复验构建中…</span>
+          {% elif v.status == 'interrupted' %}
+            <span class="badge b-muted">复验因服务重启中断</span>
+          {% else %}
+            <span class="badge b-muted">{{ v.status }}</span>
+          {% endif %}
+          {% if v.reason %}<pre class="verify-reason">{{ v.reason }}</pre>{% endif %}
+          {% if v.material_warnings %}
+            <pre class="verify-reason warn">⚠ {{ v.material_warnings | join('\n⚠ ') }}</pre>
+          {% endif %}
+          {% if v.log_excerpt %}<pre class="log" style="max-height:240px;margin-top:10px">{{ v.log_excerpt }}</pre>{% endif %}
+        {% else %}
+          <div class="hint">还没有复验记录。点击上方“复验构建”，系统会在
+            系统临时目录（容器内默认 <code>/tmp/collector-reverify/</code>，可用
+            <code>DRILL_REVERIFY_DIR</code> 覆盖）下另开一个全新空目录重建。</div>
+        {% endif %}
+      </div>
+
+      {% if run.verifications and run.verifications|length > 1 %}
+      <details style="margin-top:12px">
+        <summary class="hint" style="cursor:pointer">历史复验记录（{{ run.verifications|length - 1 }} 次更早，日志与产物各自独立保存）</summary>
+        <table style="margin-top:8px">
+          <thead><tr><th>attempt</th><th>状态</th><th>原始 SHA-256</th><th>复验 SHA-256</th><th>时间</th><th></th></tr></thead>
+          <tbody>
+          {% for old in run.verifications[:-1] | reverse %}
+            <tr>
+              <td class="mono">{{ old.attempt_id }}</td>
+              <td class="mono">{{ old.status }}</td>
+              <td class="sha">{% if old.original_sha256 %}{{ old.original_sha256[:16] }}…{% else %}—{% endif %}</td>
+              <td class="sha">{% if old.rebuilt_sha256 %}{{ old.rebuilt_sha256[:16] }}…{% else %}—{% endif %}</td>
+              <td class="hint mono">{{ old.finished_iso or old.started_iso }}</td>
+              <td>{% if old.log_available or old.status in ['passed','failed','mismatch'] %}<a class="btn" href="{{ old.log_url }}" target="_blank">日志</a>{% endif %}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </details>
+      {% endif %}
+    {% endif %}
+  </div>
+</div>
+
 <div class="card">
   <h2>全机构 GCC 并发采样（/proc，20ms 一次）</h2>
   <svg id="spark" class="spark" preserveAspectRatio="none"></svg>
@@ -43,10 +154,15 @@
 <script>
 const RUN_ID = {{ run.id|tojson }};
 const INITIAL = {{ run|tojson }};
-let active = {{ 'true' if is_active else 'false' }};
+const BUILD_ACTIVE_INITIAL = {{ 'true' if is_active else 'false' }};
 let timer = null;
 
 function el(html){ const t=document.createElement('template'); t.innerHTML=html.trim(); return t.content.firstElementChild; }
+function esc(s){
+  return String(s === null || s === undefined ? '' : s)
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
 
 function verdictBadge(m){
   if (m.status !== 'done') return '<span class="badge b-run"><span class="live-dot"></span>构建中…</span>';
@@ -80,6 +196,111 @@ function renderMetrics(m){
     <div class="metric ${tokenCls}"><div class="k">jobserver 令牌核算</div>
       <div class="v" style="font-size:22px">${tokenTxt}</div></div>`;
   document.getElementById('statusBadge').innerHTML = verdictBadge(m);
+}
+
+function verifyBadge(v){
+  if (!v) return '';
+  const map = {
+    passed: ['b-ok','✓ 复验通过 · 两份 .so 字节一致'],
+    mismatch: ['b-bad','✗ SHA-256 不一致 · 复验未通过'],
+    missing_materials: ['b-warn','缺少原始材料 · 未复验'],
+    missing_original: ['b-warn','缺少原始构建产物'],
+    failed: ['b-bad','复验构建失败'],
+    running: ['b-run','__dot__复验构建中…'],
+    interrupted: ['b-muted','复验因服务重启中断']
+  };
+  const [cls,txt] = map[v.status] || ['b-muted', esc(v.status)];
+  const inner = v.status === 'running' ? '<span class="live-dot"></span>复验构建中…' : txt;
+  return `<span class="badge ${cls}">${inner}</span>`;
+}
+
+function renderVerify(m){
+  const box = document.getElementById('verifyBox');
+  if (!box) return;
+  if (m.verdict !== 'success'){
+    box.innerHTML = `<div class="hint">只有<b>构建成功</b>并保存了 <code>collector-plugin.so</code> 的演练才提供复验。
+      当前结论：<span class="badge b-muted">${esc(m.verdict || m.status)}</span></div>`;
+    return;
+  }
+  const v = m.verification || m.reverify || null;
+  const o = m.original_so || null;
+  const running = v && v.status === 'running';
+  const origSha = (v && v.original_sha256) || (o && o.sha256) || '';
+  const origSize = (v && v.original_size) || (o && o.size) || null;
+
+  let rows = `
+    <tr>
+      <td><b>原始构建</b><br><span class="hint mono">runs/${esc(m.id)}/collector-plugin.so</span></td>
+      <td class="sha" id="origSha" data-sha-role="original-sha256">${origSha ? esc(origSha) : '<span class="muted">—</span>'}</td>
+      <td class="mono">${origSize!==null ? origSize+' B' : '—'}</td>
+      <td>${o ? `<a class="btn" href="/runs/${esc(m.id)}/so">下载 .so</a>` : ''}</td>
+    </tr>
+    <tr>
+      <td><b>复验重建</b><br>
+        ${v && v.rebuild_dir ? `<span class="hint mono" title="${esc(v.rebuild_dir)}">${esc(v.rebuild_dir)}</span>`
+                             : '<span class="hint">尚未重建</span>'}</td>
+      <td class="sha" id="verifySha" data-sha-role="rebuilt-sha256">${v && v.rebuilt_sha256 ? esc(v.rebuilt_sha256) : '<span class="muted">—</span>'}</td>
+      <td class="mono">${v && v.rebuilt_size ? v.rebuilt_size+' B' : '—'}</td>
+      <td>
+        ${v && (v.so_available || v.rebuilt_sha256) ? `<a class="btn" href="${esc(v.so_url)}">下载 .so</a>` : ''}
+        ${v && (v.log_available || ['passed','failed','mismatch'].includes(v.status)) ? `<a class="btn" href="${esc(v.log_url)}" target="_blank">复验日志</a>` : ''}
+      </td>
+    </tr>`;
+
+  let status = '';
+  if (v){
+    status = `<div id="verifyStatus" style="margin-top:14px">${verifyBadge(v)}`;
+    if (v.reason) status += `<pre class="verify-reason">${esc(v.reason)}</pre>`;
+    if (v.material_warnings && v.material_warnings.length){
+      status += `<pre class="verify-reason warn">⚠ ${esc(v.material_warnings.join('\n⚠ '))}</pre>`;
+    }
+    const dc = v.rebuilt_debug_check;
+    if (dc && v.status === 'passed'){
+      status += `<div class="hint" style="margin-top:8px">调试信息核对：`
+        + `.debug_info=${dc.has_debug_info_section ? '有 ✓' : '无 ✗'}，`
+        + `仓库相对源码路径(sample/src/)=${dc.records_repo_relative_sources ? '是 ✓' : '否 ✗'}，`
+        + `未泄漏重建绝对路径=${dc.abs_build_root_leaked === false ? '✓' : (dc.abs_build_root_leaked ? '✗' : '—')}`
+        + `</div>`;
+    }
+    if (v.log_excerpt) status += `<pre class="log" style="max-height:240px;margin-top:10px">${esc(v.log_excerpt)}</pre>`;
+    status += `</div>`;
+  } else {
+    status = `<div id="verifyStatus" style="margin-top:14px"><div class="hint">还没有复验记录。点击上方“复验构建”，系统会在系统临时目录下另开一个全新空目录重建。</div></div>`;
+  }
+
+  let history = '';
+  const all = m.verifications || [];
+  if (all.length > 1){
+    history = `<details style="margin-top:12px"><summary class="hint" style="cursor:pointer">历史复验记录（${all.length-1} 次更早，日志与产物各自独立保存）</summary>
+      <table style="margin-top:8px"><thead><tr><th>attempt</th><th>状态</th><th>原始 SHA-256</th><th>复验 SHA-256</th><th>时间</th><th></th></tr></thead><tbody>`
+      + all.slice(0, -1).reverse().map(x => `<tr>
+          <td class="mono">${esc(x.attempt_id)}</td><td class="mono">${esc(x.status)}</td>
+          <td class="sha">${x.original_sha256 ? esc(x.original_sha256.slice(0,16))+'…' : '—'}</td>
+          <td class="sha">${x.rebuilt_sha256 ? esc(x.rebuilt_sha256.slice(0,16))+'…' : '—'}</td>
+          <td class="hint mono">${esc(x.finished_iso || x.started_iso || '')}</td>
+          <td>${(x.log_available || ['passed','failed','mismatch'].includes(x.status)) && x.log_url ? `<a class="btn" href="${esc(x.log_url)}" target="_blank">日志</a>` : ''}</td>
+        </tr>`).join('')
+      + `</tbody></table></details>`;
+  }
+
+  box.innerHTML = `
+    <form method="post" action="/runs/${esc(m.id)}/reverify#verify" style="margin:0 0 14px">
+      <button class="primary" type="submit" style="width:auto;padding:10px 24px" ${running ? 'disabled' : ''}>
+        ${running ? '<span class="live-dot"></span>复验构建中…' : '复验构建'}
+      </button>
+      <span class="hint" style="margin-left:10px">
+        沿用开工前留存的 <code>sample/</code> 源码树、<code>tools/</code> 构建脚本与构建参数，
+        在另一个绝对路径下的<b>全新空目录</b>里重建；两份 <code>.so</code> 均保留 <code>-g</code>
+        调试信息、源码位置按仓库相对路径（<code>sample/src/…</code>）记录；
+        <b>整文件 SHA-256 一致才显示通过</b>。
+      </span>
+    </form>
+    <table class="sha-table">
+      <thead><tr><th style="width:170px">文件</th><th>SHA-256（整文件）</th><th style="width:110px">大小</th><th style="width:150px">产物 / 日志</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+    ${status}
+    ${history}`;
 }
 
 function renderSpark(m){
@@ -159,23 +380,30 @@ async function refreshLog(){
 }
 
 function renderAll(m){
-  renderMetrics(m); renderSpark(m); renderSummaries(m);
+  renderMetrics(m); renderVerify(m); renderSpark(m); renderSummaries(m);
+}
+
+function shouldKeepPolling(m){
+  if (m.is_active) return true;
+  const v = m.verification || m.reverify;
+  return !!(v && v.status === 'running');
 }
 
 async function poll(){
   try{
     const resp = await fetch(`/api/runs/${RUN_ID}`);
     const m = await resp.json();
-    active = !!m.is_active;
     renderAll(m);
     await refreshLog();
-    if (!active){ clearInterval(timer); }
+    if (!shouldKeepPolling(m) && timer){ clearInterval(timer); timer = null; }
   }catch(e){ /* keep polling */ }
 }
 
 renderAll(INITIAL);
 refreshLog();
-if (active){ timer = setInterval(poll, 1000); }
+if (BUILD_ACTIVE_INITIAL || (INITIAL.verification && INITIAL.verification.status === 'running')){
+  timer = setInterval(poll, 1000);
+}
 document.getElementById('refreshLog').addEventListener('click', refreshLog);
 </script>
 {% endblock %}

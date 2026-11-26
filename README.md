@@ -8,7 +8,10 @@ GNU Make 4.3 的**管道 jobserver**：每个批目标先用 make 已分给该�
 恒不超过网页选择的 `-j2` / `-j4`。
 
 仓库里还带一个 Flask 演练页：选 `-j2` 或 `-j4`、可勾选**注入真实编译失败**、
-在线看 GCC 并发曲线 / 各批令牌账 / 完整构建日志；并用 Docker Compose 一键启动。
+在线看 GCC 并发曲线 / 各批令牌账 / 完整构建日志；构建成功后还能一键
+**“复验构建”**——用开工前留存的样例源码树与构建脚本，在另一个绝对路径的空目录里
+按原参数重建 `collector-plugin.so`，网页列出两份文件的 SHA-256，**整文件字节一致**
+才判通过；并用 Docker Compose 一键启动。
 
 ---
 
@@ -183,36 +186,114 @@ Flask 链路也用 test client 与真实 HTTP（`POST /build`、轮询
 
 ---
 
-## 5. 目录说明
+## 5. 复验构建（原输入留存 × 另一绝对路径重建 × SHA-256 逐字节核对）
+
+演练详情页在**构建成功**后出现“**复验构建**”按钮；也可直接调用
+`POST/GET /runs/<id>/reverify`（另有别名 `/runs/<id>/verify`、
+`/runs/<id>/rebuild`、`POST /api/runs/<id>/reverify`，JSON 调用返回 attempt_id）。
+
+完整链路（实现见 `web/server.py`）：
+
+1. **开工前留存材料**：每次普通演练编译前，把 `sample/`（含 `Makefile`、`src/`
+   以及已生成的 `normal/workload.inc`，排除 `build/`、`__pycache__`）和
+   `tools/{batchcc,gen_sample,procsampler}.py` 复制到 `runs/<id>/materials/`，
+   并写 `runs/<id>/materials-manifest.json`（每项含仓库相对路径、大小、SHA-256）。
+2. **用这份材料编译 + 记录参数 + 保存 .so**：材料再复制到本次演练独占的
+   `runs/<id>/workspace/`，实际执行
+   `make -C runs/<id>/workspace/sample -jN all`。构建参数（argv、jobs、
+   fail 开关、完整 CFLAGS、prefix-map、workspace、make/gcc/python 版本）记入
+   `meta.json.build_params`。成功后把插件另存为
+   `runs/<id>/collector-plugin.so` 并记录 SHA-256 / 大小 / 调试段检查。
+3. **另一个绝对路径的空目录复验**：复验把留存材料物化到
+   `$DRILL_REVERIFY_DIR/rv-<run>-…/`（默认 `/tmp/collector-reverify/` 下用
+   `mkdtemp` 新建的**空目录**，与仓库绝对路径完全不同），沿用记录的 jobs /
+   FAIL / CFLAGS 真实重建。每次尝试独立保存
+   `runs/<id>/reverify/<attempt-id>/{verify.log,collector-plugin.so}`，
+   并维护最近一次的稳定副本 `runs/<id>/reverify/{verify.log,collector-plugin.so}`。
+   多次复验之间、以及复验与普通演练之间，目录 / 日志 / 产物互不覆盖。
+4. **调试信息 + 仓库相对源码位置**：两份 `.so` 都以 `-O0 -g` 编译，保留
+   `.debug_info` / `.debug_line` 等 DWARF 段；CFLAGS 还带
+   `-ffile-prefix-map=<该次仓库根绝对路径>/=`，把构建根前缀抹空，因此
+   DWARF 中记录的是 **仓库相对路径**，例如
+   `DW_AT_name = sample/src/alpha/modbus_channel_01.c`、
+   `DW_AT_comp_dir = sample`，且二进制中不残留任何一次构建的绝对路径。
+5. **SHA-256 判定**：详情页列出原始 `.so` 与复验 `.so` 的两份 SHA-256、大小、
+   下载链接与复验日志；服务端重新读盘计算双哈希并用 `filecmp` 做整文件逐字节比较，
+   只有 `sha256_match && bytes_identical` 才置 `status="passed"`、显示
+   “复验通过”。由于上述路径映射且构建本身确定性，两个不同绝对路径下的 `.so`
+   实测 SHA-256 完全相同（`73be8156…c24`，`readelf -n` 的 Build ID 也一致）。
+6. **缺材料 / 复验失败**：材料目录或清单中的文件缺失时置
+   `missing_materials`，页面逐项列出缺少的路径与原因；材料内容被改动（SHA-256
+   与清单不符）只追加 `material_warnings`，仍尝试真实重建——若因此触发
+   `#error` 或 make 非零退出，则置 `failed`，记录退出码、日志尾部与完整
+   `verify.log`；原始 `.so` 丢失则 `missing_original`。这些分支都**只写
+   `meta.verification(s)` 字段，绝不改动原构建的 verdict / build.log /
+   collector-plugin.so**，页面继续展示原构建结果与原始 SHA-256。
+
+复验跑在独立后台线程，**不占用**普通演练的全局构建槽：复验进行中仍可
+`POST /build` 发起普通演练（普通演练彼此仍单开，避免共享资源竞争），两类构建
+使用各自的 workspace / 临时目录与 run 产物目录。
+
+端到端自检（真实 HTTP + 真 make/gcc，隔离的临时 runs/reverify 目录，48 项断言）：
+
+```bash
+python3 tests/reverify_e2e.py
+```
+
+覆盖：构建成功→留存→复验通过（双哈希相等、逐字节一致、调试段 / 相对路径 /
+绝对路径不泄漏、产物下载）、复验中并发发起新演练且互不覆盖、删除材料→
+`missing_materials` 且原结果保留、篡改留存源码→真实验证构建 `failed` 且原结果保留。
+
+---
+
+## 6. 目录说明
 
 ```
 tools/batchcc.py       核心：jobserver 客户端 + 批调度器 + CLI + JSONL 事件
 tools/procsampler.py   /proc GCC 并发采样器（Web 与 drill 共用的独立旁证）
 tools/gen_sample.py    内置 C 样例工作负载生成器
 sample/Makefile        两个 '+' 批目标 + 一个普通 GCC 目标 + 链接
-web/server.py          Flask：构建管理、meta/日志、API、采样
-web/templates/         演练台页面（档位选择 / 并发曲线 / 令牌账 / 日志）
+web/server.py          Flask：构建管理、meta/日志、API、采样、材料留存与复验引擎
+web/templates/         演练台页面（档位 / 曲线 / 令牌账 / 日志 / 复验卡片与双 SHA-256）
 tests/test_batchcc.py  令牌协议确定性单测（自控管道 + 不同字节 + 假慢编译器）
 tests/fakecc.py        可设睡眠 / 失败的假编译器
 tests/drill.py         真 make 四场演练 + 硬校验
+tests/reverify_e2e.py  复验功能真实 HTTP 端到端：通过 / 并发 / 缺材料 / 篡改失败（48 断言）
 Dockerfile             python:3.11-slim-bookworm + make4.3 + gcc
-docker-compose.yml     http://127.0.0.1:8000，挂载 ./runs
+docker-compose.yml     http://127.0.0.1:8000，挂载 ./runs，DRILL_REVERIFY_DIR=/tmp/...
 ci.sh                  CI 入口：单测 + drill
 ```
 
-每次网页构建产物：`runs/<时间-id>/{meta.json,build.log,events.jsonl}`。
+每次网页演练在 `runs/<时间-id>/` 下产出（互不覆盖）：
+
+```
+meta.json  build.log  events.jsonl
+materials/                 开工前留存的 sample 源码树 + tools 构建脚本
+materials-manifest.json    留存清单（相对路径 / 大小 / SHA-256）
+workspace/                 普通演练实际编译的本次独占工作区
+collector-plugin.so        成功后保存的原始插件（-g，仓库相对调试路径）
+reverify/<attempt-id>/     每次复验各自的 verify.log + 重建 .so
+reverify/verify.log, collector-plugin.so   最近一次复验的稳定副本
+```
+
+复验的临时重建目录在仓库之外的另一个绝对路径（默认
+`/tmp/collector-reverify/rv-<run>-…/`，可用 `DRILL_REVERIFY_DIR` 覆盖）。
 
 ---
 
-## 6. 已知限制 / 未完成项（如实说明）
+## 7. 已知限制 / 未完成项（如实说明）
 
 1. **本环境没有 docker / docker compose 可执行文件或守护进程**，因此
    `docker compose up --build` 没能在交付环境里实际 build/up 验证；
    `docker-compose.yml` 已通过 PyYAML 解析核对，Dockerfile 用的是与本机
    一致的 bookworm + Make 4.3 + gcc12，且应用本身已用等价的本机
-   `python3 web/server.py` 完整跑通。容器实跑需在有 Docker 的机器上确认。
-2. 没有浏览器 / 截图环境，页面只验证到模板渲染、HTTP 200、接口数据正确；
-   前端 JS（轮询、SVG 曲线）未做真实浏览器点击验证。
+   `python3 app.py`（0.0.0.0:8000）完整跑通：真实 `-j2/-j4` 构建、复验通过、
+   缺材料、篡改失败、复验中并发新演练均实测通过（见第 5 节与
+   `tests/reverify_e2e.py`）。容器实跑仍需在有 Docker 的机器上最终确认。
+2. 没有浏览器 / 截图环境；页面验证到 Jinja 直出 HTML 含双 SHA-256 与结论、
+   HTTP 200、API 数据正确，渲染后的内联 JS 通过 `node --check` 语法检查，
+   但前端轮询 / 重渲染 / SVG 未做真实浏览器点击验证（表单为普通 POST，
+   无 JS 也能在刷新后看到服务端直出结论）。
 3. `/proc` 20ms 采样是**外部旁证**（已按 make 进程子树过滤、排除僵尸），
    可能漏掉极短命的越界；并发上限的严格保证来自第 3 节的令牌协议，而非采样。
    样例负载下多轮四场都稳定采到峰值恰为 `-j`，但不保证任意机器 / 调度时序
@@ -222,5 +303,8 @@ ci.sh                  CI 入口：单测 + drill
 5. 目前只支持 Make 4.3 的**管道**风格 `--jobserver-auth=R,W`；检测到 4.4 的
    `fifo:PATH` 会提示并退化为隐式串行，未实现 FIFO 客户端。
 6. 按约定**未创建 git commit**；所有改动都在工作区，可用 `git status` /
-   `git diff --no-index /dev/null <file>` 核对。`sample/build/`、
-   `runs/*`（保留 `.gitkeep`）、`__pycache__` 已加入 `.gitignore`。
+   `git diff HEAD -- <file>` 核对（当前索引里旧文件呈暂存删除、工作区为
+   未跟踪态，故直接 `git diff` 可能为空，需要 `git diff HEAD -- <path>`）。
+   `sample/build/`、`runs/*`（保留 `.gitkeep`）、`__pycache__` 已加入
+   `.gitignore`。本机为跑测试通过 get-pip 向 `~/.local` 装了 Flask 3.1.3
+   （Docker 镜像则按 `requirements.txt` 安装，不依赖该用户目录）。

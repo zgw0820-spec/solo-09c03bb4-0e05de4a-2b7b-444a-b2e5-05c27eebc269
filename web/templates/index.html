@@ -86,6 +86,18 @@
             {% else %}
               <span class="badge b-bad">{{ r.verdict or '失败' }}</span>
             {% endif %}
+            {% set rv = r.verification or r.reverify %}
+            {% if rv and rv.status == 'passed' %}
+              <br><span class="badge b-ok" style="margin-top:5px">复验通过 · SHA-256 一致</span>
+            {% elif rv and rv.status == 'mismatch' %}
+              <br><span class="badge b-bad" style="margin-top:5px">复验 SHA-256 不一致</span>
+            {% elif rv and rv.status in ('missing_materials','missing_original') %}
+              <br><span class="badge b-warn" style="margin-top:5px">复验：材料缺失</span>
+            {% elif rv and rv.status == 'failed' %}
+              <br><span class="badge b-bad" style="margin-top:5px">复验构建失败</span>
+            {% elif rv and rv.status == 'running' %}
+              <br><span class="badge b-run" style="margin-top:5px"><span class="live-dot"></span>复验中</span>
+            {% endif %}
           </td>
           <td style="font-variant-numeric:tabular-nums">
             {% if r.peak_gcc is defined %}

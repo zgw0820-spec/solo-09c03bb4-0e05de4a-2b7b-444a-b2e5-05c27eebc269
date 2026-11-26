@@ -12,6 +12,9 @@ services:
     environment:
       PORT: "8000"
       DRILL_RUNS_DIR: /workspace/runs
+      # 复验时在容器内“另一个绝对路径”的全新空目录重建；重建出的 .so 与
+      # 日志会另外复制回 ./runs/<id>/reverify/<attempt>/ 持久保留。
+      DRILL_REVERIFY_DIR: /tmp/collector-reverify
     volumes:
       # 构建日志 / meta / JSONL 落到宿主机，方便“查看构建日志”和事后核对。
       - ./runs:/workspace/runs
